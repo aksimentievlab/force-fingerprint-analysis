@@ -1,0 +1,28 @@
+[project]
+name = "example_uv_project"
+version = "0.1.0"
+description = "Example uv project for CG simulation and analysis"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "ipdb>=0.13.13",
+    "ipython>=8.18.1",
+]
+
+[dependency-groups]
+release = ["arbdmodel","mrdna"]
+local = ["arbdmodel","mrdna"]
+
+[tool.uv]
+default-groups = ["release"]
+conflicts = [[{ group = "release" }, { group = "local" }]]
+
+[tool.uv.sources]
+mrdna = [
+  { git = "https://gitlab.engr.illinois.edu/tbgl/tools/mrdna.git", branch = "master", group = "release"},
+  { path = "/home/cmaffeo2/development/mrdna", editable = true, group = "local"},
+]
+arbdmodel = [
+  { git = "https://gitlab.engr.illinois.edu/tbgl/tools/arbdmodel.git", branch = "main", group = "release"},
+  { path = "/home/cmaffeo2/development/arbdmodel", editable = true, group = "local"},
+]
