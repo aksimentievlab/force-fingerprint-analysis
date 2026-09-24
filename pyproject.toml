@@ -10,8 +10,8 @@ dependencies = [
 ]
 
 [dependency-groups]
-release = ["arbdmodel","mrdna"]
-local = ["arbdmodel","mrdna"]
+release = ["arbdmodel","mrdna","chrispy"]
+local = ["arbdmodel","mrdna","chrispy"]
 
 [tool.uv]
 default-groups = ["release"]
@@ -25,4 +25,8 @@ mrdna = [
 arbdmodel = [
   { git = "https://gitlab.engr.illinois.edu/tbgl/tools/arbdmodel.git", branch = "main", group = "release"},
   { path = "/home/cmaffeo2/development/arbdmodel", editable = true, group = "local"},
+]
+chrispy = [
+  { git = "file:///home/cmaffeo2/scripts/chrispy", branch = "main", group = "release"},
+  { path = "/home/cmaffeo2/scripts/chrispy", editable = true, group = "local"},
 ]
