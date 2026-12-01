@@ -5,6 +5,7 @@ description = "Example uv project for CG simulation and analysis"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
+    "deeptime>=0.4.5",
     "ipdb>=0.13.13",
     "ipython>=8.18.1",
 ]
