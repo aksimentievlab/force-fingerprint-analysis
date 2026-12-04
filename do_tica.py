@@ -1,11 +1,11 @@
 """Run TICA, PCA and/or PCA-then-TICA on force, coordinate or velocity trajectories."""
 import argparse
 import logging
-import os
 from pathlib import Path
 
 import numpy as np
 
+from forceca import provenance
 from forceca.config import PATH_TO_SYSTEM, get_system
 from forceca.decomposition import (ComponentResult, fit_pca, fit_tica,
                                    heldout_autocorrelation)
@@ -37,12 +37,16 @@ def parse_args(argv=None):
     p.add_argument("--validate", action="store_true",
                    help="for TICA analyses, fit on the first half and report held-out "
                         "autocorrelation of each IC")
-    p.add_argument("-r", "--residue", action="store_true", help="per-residue averages")
+    p.add_argument("-r", "--residue", action="store_true", help="per-residue sites")
+    p.add_argument("--force-reduce", choices=["sum", "mean"], default="sum",
+                   help="how residue-mode forces combine atoms (sum = net force on the "
+                        "residue; ignored for atoms, coordinates and velocities)")
     q = p.add_mutually_exclusive_group()
     q.add_argument("-c", "--coordinates", action="store_true")
     q.add_argument("-v", "--velocities", action="store_true")
     p.add_argument("--peak-displacement", type=float, default=3.0,
                    help="largest per-site displacement in mode animations (Angstrom)")
+    p.add_argument("-o", "--output-root", default=".", help="where output directories go")
     p.add_argument("--recompute", action="store_true", help="ignore cached results")
     p.add_argument("--verbose", action="store_true")
     args = p.parse_args(argv)
@@ -50,6 +54,8 @@ def parse_args(argv=None):
         args.lagtime = args.block
     args.quantity = ("coordinates" if args.coordinates
                      else "velocities" if args.velocities else "force")
+    if not (args.residue and args.quantity == "force"):
+        args.force_reduce = None          # not applicable; kept out of names and hashes
     return args
 
 
@@ -63,25 +69,47 @@ def torch_device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def output_prefix(args, alg: str) -> str:
-    name = {"tica": f"tica-{args.block}-{args.lagtime}",
-            "pca_then_tica": f"pcatica-{args.n_pca}-{args.block}-{args.lagtime}",
-            "pca": "pca"}[alg]
-    suffix = {"coordinates": "-coor", "velocities": "-vels", "force": ""}[args.quantity]
-    directory = f"{name}{'-res' if args.residue else ''}{suffix}"
-    os.makedirs(directory, exist_ok=True)
-    return f"{directory}/{args.system}"
+def feature_params(args) -> dict:
+    """Everything that determines the feature matrix X."""
+    keys = ["system", "quantity", "residue", "force_reduce", "block", "start",
+            "coord_stride"]
+    return {k: getattr(args, k) for k in keys if getattr(args, k) is not None}
 
 
 def run_params(args, alg: str) -> dict:
-    """Everything that affects the result; used to validate the cache."""
-    keys = ["system", "block", "start", "coord_stride", "num_components",
-            "residue", "quantity"]
+    """Everything that determines an analysis result."""
+    keys = ["num_components"]
     if alg in TICA_LIKE:
         keys += ["lagtime", "epsilon"]
     if alg == "pca_then_tica":
         keys += ["n_pca"]
-    return {"analysis": alg, **{k: getattr(args, k) for k in keys}}
+    return {"analysis": alg, **feature_params(args), **{k: getattr(args, k) for k in keys}}
+
+
+def _site_tag(args) -> str:
+    quantity = {"coordinates": "-coor", "velocities": "-vels", "force": ""}[args.quantity]
+    return (f"{'-res' if args.residue else ''}"
+            f"{'-' + args.force_reduce if args.force_reduce else ''}{quantity}")
+
+
+def output_prefix(args, alg: str) -> str:
+    # Readable part for browsing; the hash covers every setting in run_params
+    name = {"tica": f"tica-{args.block}-{args.lagtime}",
+            "pca_then_tica": f"pcatica-{args.n_pca}-{args.block}-{args.lagtime}",
+            "pca": f"pca-{args.block}"}[alg]
+    return provenance.output_prefix(name + _site_tag(args), run_params(args, alg),
+                                    args.output_root)
+
+
+def feature_prefix(args) -> str:
+    return provenance.output_prefix(f"features-{args.block}{_site_tag(args)}",
+                                    feature_params(args), args.output_root)
+
+
+def input_files(files, quantity) -> list:
+    data = {"force": files.force_dcd, "coordinates": None,
+            "velocities": files.vel_dcd}[quantity]
+    return [files.psf, files.coord_dcd, data]
 
 
 def fit(alg: str, X, frames, args, params) -> ComponentResult:
@@ -106,13 +134,29 @@ def validate(alg: str, X, args, prefix: str) -> None:
                 alg, path, lines)
 
 
+def load_cached(cache: Path, params: dict, inputs: list):
+    if not cache.exists():
+        return None
+    result = ComponentResult.load(cache)
+    if result.params != params:
+        logger.info("Cache %s was made with different parameters; recomputing", cache)
+        return None
+    if provenance.inputs_changed(result.provenance, inputs):
+        logger.info("Input files changed since %s was made; recomputing", cache)
+        return None
+    logger.info("Using cached %s (created %s)", cache, result.provenance.get("created", "?"))
+    return result
+
+
 def main(argv=None):
     args = parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(name)s %(levelname)s: %(message)s")
 
     files = get_system(args.system)
-    traj = open_trajectories(files, args.quantity, args.residue)
+    inputs = input_files(files, args.quantity)
+    traj = open_trajectories(files, args.quantity, args.residue,
+                             force_reduce=args.force_reduce or "mean")
     algs = ANALYSES if args.analysis == "all" else [args.analysis]
 
     X = frames = None  # read lazily, at most once for all analyses
@@ -122,8 +166,11 @@ def main(argv=None):
         if X is None:
             X, frames = build_features(traj, start=args.start, block=args.block,
                                        coord_stride=args.coord_stride)
+            fprefix = feature_prefix(args)
             if args.quantity == "force":
-                save_force_statistics(X, output_prefix(args, algs[0]))
+                save_force_statistics(X, fprefix)
+            provenance.write(fprefix, provenance.collect(
+                feature_params(args), inputs, {"n_rows": len(X), "n_features": X.shape[1]}))
         return X, frames
 
     for alg in algs:
@@ -131,22 +178,21 @@ def main(argv=None):
         cache = Path(f"{prefix}.components.npz")
         params = run_params(args, alg)
 
-        result = None
-        if cache.exists() and not args.recompute:
-            result = ComponentResult.load(cache)
-            if result.params != params:
-                logger.info("Cache %s was made with different parameters; recomputing", cache)
-                result = None
-
+        result = None if args.recompute else load_cached(cache, params, inputs)
         if result is None:
             result = fit(alg, *features(), args, params)
+            result.provenance = provenance.collect(params, inputs,
+                                                   {"n_rows": len(features()[0])})
             result.save(cache)
+            provenance.write(prefix, result.provenance)
 
         if args.validate and alg in TICA_LIKE:
             validate(alg, features()[0], args, prefix)
 
         write_mode_trajectories(result, traj.topology, traj.reference_coords(0), prefix,
                                 peak_displacement=args.peak_displacement)
+        provenance.write(prefix, {"peak_displacement": args.peak_displacement,
+                                  "argv": provenance.collect({}, [])["argv"]}, "modes")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ component, so they have the units of the input data and are comparable across
 modes and methods.
 """
 import ast
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -30,6 +31,7 @@ class ComponentResult:
     frames: np.ndarray          # raw frame index of each projection row
     lag_frames: Optional[int] = None   # TICA lag in raw trajectory frames
     params: dict = field(default_factory=dict)
+    provenance: dict = field(default_factory=dict)
 
     @property
     def n_components(self) -> int:
@@ -49,6 +51,7 @@ class ComponentResult:
             projections=self.projections, frames=self.frames,
             lag_frames=-1 if self.lag_frames is None else self.lag_frames,
             params=np.array(repr(sorted(self.params.items()))),
+            provenance=np.array(json.dumps(self.provenance, default=str)),
         )
 
     @classmethod
@@ -59,7 +62,9 @@ class ComponentResult:
                    component_std=d["component_std"], eigenvalues=d["eigenvalues"],
                    projections=d["projections"], frames=d["frames"],
                    lag_frames=None if lag < 0 else lag,
-                   params=dict(ast.literal_eval(str(d["params"]))))
+                   params=dict(ast.literal_eval(str(d["params"]))),
+                   provenance=(json.loads(str(d["provenance"]))
+                               if "provenance" in d.files else {}))
 
 
 def _patterns_from_projections(Xc: np.ndarray, Y: np.ndarray):
@@ -115,14 +120,24 @@ def _fit_tica_transform(X: np.ndarray, lag_rows: int, dim: int, epsilon: float,
 
     # scaling=None: projections are unit-variance ICs. epsilon > 0 discards
     # near-null directions of C00 (e.g. those removed by alignment).
-    model = TICA(lagtime=lag_rows, dim=dim, epsilon=epsilon,
+    # deeptime orders ICs by |eigenvalue|, so strongly anticorrelated (oscillatory)
+    # directions outrank slow ones and can push them out of a truncated model.
+    # Fit all dimensions, then keep the most positive eigenvalues (slowest) first.
+    model = TICA(lagtime=lag_rows, dim=None, epsilon=epsilon,
                  scaling=None).fit(Z).fetch_model()
+    n_out = model.transform(Z[:2]).shape[1]
+    eig_all = np.asarray(model.singular_values)[:n_out]
+    order = np.argsort(-eig_all)[:dim]
+    n_neg = int((eig_all < 0).sum())
+    if n_neg:
+        logger.info("%d of %d TICA eigenvalues are negative (anticorrelated at this lag); "
+                    "most negative: %s", n_neg, n_out, np.round(np.sort(eig_all)[:5], 3))
 
     def transform(data: np.ndarray) -> np.ndarray:
         d = data - mean
-        return model.transform(d @ V if V is not None else d)
+        return model.transform(d @ V if V is not None else d)[:, order]
 
-    return transform, np.asarray(model.singular_values)
+    return transform, eig_all[order]
 
 
 def fit_pca(X: np.ndarray, n_components: int, frames: np.ndarray,
@@ -169,8 +184,9 @@ def fit_tica(X: np.ndarray, lag_frames: int, stride: int, n_components: int,
                 np.round(eig[:10], 4))
     logger.info("Implied timescales in frames (first 10): %s",
                 np.round(result.timescales()[:10], 1))
-    if np.any(eig[:k] < 0):
-        logger.warning("Negative TICA eigenvalues: those components are noise at this lag")
+    if np.any(eig[:k] <= 0):
+        logger.warning("Some kept ICs have eigenvalue <= 0: no slow (positively "
+                       "autocorrelated) structure in those directions at this lag")
     return result
 
 
