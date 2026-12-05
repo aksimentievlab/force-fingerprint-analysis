@@ -36,16 +36,35 @@ forceca/
   residue_forces.py        virial check, χ-torsion detection and torque extraction
   features.py              one-pass per-residue feature extraction
   output.py                mode animations, force statistics
+  cli.py                   system selection and --all-systems batch runs
   provenance.py            hashed output directories, provenance records
 ```
 
-## Configuration
+## Configuration and choosing systems
 
-Systems are defined in `forceca/config.py`: `PATH_TO_SYSTEM` maps a name to its
-directory, and `get_system()` builds the PSF and DCD paths (force, coordinate and
-optional velocity trajectories) and the atom selection (`protein`, or
-`segid P1 P2` for the sbd2 systems). The coordinate trajectory must hold
-instantaneous positions written at the same steps as the forces.
+Systems are directories under a root: `--root`, defaulting to `$FORCECA_ROOT` (or the
+fallback in `forceca/config.py`). Each script takes one of:
+
+- a system name under the root, e.g. `python do_tica.py sysA_1 ...`
+- a path to a system directory, e.g. `python do_tica.py /data/runs/sysA_1 ...`
+- `--all-systems`: every directory under the root that contains a `.done` file or
+  folder
+
+File naming within a system directory lives in one function, `_system_files` in
+`forceca/config.py`, which returns the PSF, force, coordinate and optional velocity
+paths and the atom selection (`protein`, or `segid P1 P2` for the sbd2 systems). The
+coordinate trajectory must hold instantaneous positions written at the same steps as
+the forces.
+
+**Batch runs.** With `--all-systems`, each system is checked before any trajectory is
+opened, and only missing or out-of-date outputs are computed: an output is current if
+it exists for the same settings (same hashed directory) and the input files are
+unchanged. In `do_tica.py`, a cached decomposition is reused, validation reruns only if
+its output is missing, and animations are rewritten only if `--peak-displacement`
+changed. A failing system is logged and skipped; the batch exits with status 1 if any
+failed. `--recompute` forces everything. For `calc_features.py --slow-modes`, use a
+`{system}` placeholder, e.g.
+`--slow-modes "pcatica-10-100-1000-res-coor_842fa123/{system}.components.npz"`.
 
 ## Component analysis: `do_tica.py`
 

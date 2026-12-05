@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from forceca import provenance
-from forceca.config import PATH_TO_SYSTEM, get_system
+from forceca.cli import add_system_arguments, run_for_systems
 from forceca.decomposition import (ComponentResult, fit_pca, fit_tica,
                                    heldout_autocorrelation)
 from forceca.output import save_force_statistics, write_mode_trajectories
@@ -20,7 +20,7 @@ TICA_LIKE = {"tica", "pca_then_tica"}
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(prog="do_tica", description=__doc__)
-    p.add_argument("system", choices=list(PATH_TO_SYSTEM))
+    add_system_arguments(p)
     p.add_argument("-a", "--analysis", "--algorithm", dest="analysis",
                    choices=ANALYSES + ["all"], default="all")
     p.add_argument("-l", "--lagtime", type=int, default=None,
@@ -56,7 +56,7 @@ def parse_args(argv=None):
                      else "velocities" if args.velocities else "force")
     if not (args.residue and args.quantity == "force"):
         args.force_reduce = None          # not applicable; kept out of names and hashes
-    return args
+    return p, args
 
 
 def torch_device() -> str:
@@ -148,23 +148,31 @@ def load_cached(cache: Path, params: dict, inputs: list):
     return result
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(name)s %(levelname)s: %(message)s")
+def modes_current(prefix: str, args, n_components: int) -> bool:
+    record = provenance.read(prefix, "modes")
+    if record is None or record.get("peak_displacement") != args.peak_displacement:
+        return False
+    return all(Path(f"{prefix}-{m}.xtc").exists() for m in range(min(8, n_components)))
 
-    files = get_system(args.system)
+
+def run_system(args) -> None:
+    files = args.files
     inputs = input_files(files, args.quantity)
-    traj = open_trajectories(files, args.quantity, args.residue,
-                             force_reduce=args.force_reduce or "mean")
     algs = ANALYSES if args.analysis == "all" else [args.analysis]
 
-    X = frames = None  # read lazily, at most once for all analyses
+    traj = X = frames = None  # opened and read lazily, at most once for all analyses
+
+    def trajectories():
+        nonlocal traj
+        if traj is None:
+            traj = open_trajectories(files, args.quantity, args.residue,
+                                     force_reduce=args.force_reduce or "mean")
+        return traj
 
     def features():
         nonlocal X, frames
         if X is None:
-            X, frames = build_features(traj, start=args.start, block=args.block,
+            X, frames = build_features(trajectories(), start=args.start, block=args.block,
                                        coord_stride=args.coord_stride)
             fprefix = feature_prefix(args)
             if args.quantity == "force":
@@ -179,20 +187,33 @@ def main(argv=None):
         params = run_params(args, alg)
 
         result = None if args.recompute else load_cached(cache, params, inputs)
-        if result is None:
+        fresh = result is None
+        if fresh:
             result = fit(alg, *features(), args, params)
             result.provenance = provenance.collect(params, inputs,
                                                    {"n_rows": len(features()[0])})
             result.save(cache)
             provenance.write(prefix, result.provenance)
 
-        if args.validate and alg in TICA_LIKE:
+        if args.validate and alg in TICA_LIKE and (fresh or not
+                                                   Path(f"{prefix}.heldout.txt").exists()):
             validate(alg, features()[0], args, prefix)
 
-        write_mode_trajectories(result, traj.topology, traj.reference_coords(0), prefix,
-                                peak_displacement=args.peak_displacement)
-        provenance.write(prefix, {"peak_displacement": args.peak_displacement,
-                                  "argv": provenance.collect({}, [])["argv"]}, "modes")
+        if fresh or not modes_current(prefix, args, result.n_components):
+            t = trajectories()
+            write_mode_trajectories(result, t.topology, t.reference_coords(0), prefix,
+                                    peak_displacement=args.peak_displacement)
+            provenance.write(prefix, {"peak_displacement": args.peak_displacement,
+                                      "argv": provenance.collect({}, [])["argv"]}, "modes")
+        elif not fresh:
+            logger.info("%s: %s up to date", args.system, alg)
+
+
+def main(argv=None):
+    p, args = parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(name)s %(levelname)s: %(message)s")
+    run_for_systems(p, args, run_system)
 
 
 if __name__ == "__main__":

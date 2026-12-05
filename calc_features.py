@@ -6,13 +6,10 @@ from pathlib import Path
 import numpy as np
 
 from forceca import provenance
+from forceca.cli import add_system_arguments, run_for_systems
 from forceca.decomposition import ComponentResult
 from forceca.features import extract_features
 from forceca.trajectory import open_universes
-from forceca.cli import (
-    add_system_arguments,
-    resolve_system_args,
-)
 
 logger = logging.getLogger("calc_features")
 
@@ -20,7 +17,6 @@ logger = logging.getLogger("calc_features")
 def parse_args(argv=None):
     p = argparse.ArgumentParser(prog="calc_features", description=__doc__)
     add_system_arguments(p)
-
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--stop", type=int, default=None)
     p.add_argument("-s", "--sample-stride", type=int, default=10,
@@ -40,8 +36,9 @@ def parse_args(argv=None):
                    help="velocity power in frequency bands (needs the velocity DCD)")
     p.add_argument("--vdos-edges", type=float, nargs="+", default=[0, 1, 3],
                    help="band edges in THz; the last band runs to the Nyquist frequency")
-    p.add_argument("--slow-modes", type=Path, default=None,
-                   help="components.npz from a residue-mode coordinate PCA->TICA run")
+    p.add_argument("--slow-modes", default=None,
+                   help="components.npz from a residue-mode coordinate PCA->TICA run; "
+                        "may contain {system}, e.g. pcatica-..._abcd1234/{system}.components.npz")
     p.add_argument("--n-slow", type=int, default=5,
                    help="number of slow ICs to use (choose from --validate output)")
     p.add_argument("--n-stiff-modes", type=int, default=10)
@@ -54,9 +51,11 @@ def parse_args(argv=None):
     p.add_argument("-o", "--output-root", default=".")
     p.add_argument("--recompute", action="store_true")
     p.add_argument("--verbose", action="store_true")
-    resolve_system_args(p, argv)
-    
-    return p.parse_args(argv)
+    return p, p.parse_args(argv)
+
+
+def slow_modes_path(args):
+    return Path(args.slow_modes.format(system=args.system)) if args.slow_modes else None
 
 
 def run_params(args, files) -> dict:
@@ -71,19 +70,16 @@ def run_params(args, files) -> dict:
     if args.vdos:
         params.update(vdos_edges=args.vdos_edges)
     if args.slow_modes:
-        params.update(slow_modes=str(args.slow_modes.resolve()), n_slow=args.n_slow)
+        params.update(slow_modes=str(slow_modes_path(args).resolve()), n_slow=args.n_slow)
     return params
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(name)s %(levelname)s: %(message)s")
+def run_system(args) -> None:
     files = args.files
-    force_u, coord_u = open_universes(files, "force")
-    vel_u = open_universes(files, "velocities")[0] if args.vdos else None
+    if args.vdos and files.vel_dcd is None:
+        raise FileNotFoundError(f"{files.name}: --vdos needs a velocity DCD")
     inputs = [files.psf, files.coord_dcd, files.force_dcd,
-              files.vel_dcd if args.vdos else None, args.slow_modes]
+              files.vel_dcd if args.vdos else None, slow_modes_path(args)]
 
     params = run_params(args, files)
     readable = f"residue-features-s{args.sample_stride}"
@@ -97,11 +93,16 @@ def main(argv=None):
                     prefix, record["created"])
         return
 
+    force_u, coord_u = open_universes(files, "force")
+    vel_u = open_universes(files, "velocities")[0] if args.vdos else None
     slow = None
     if args.slow_modes:
-        slow = ComponentResult.load(args.slow_modes)
+        path = slow_modes_path(args)
+        if not path.exists():
+            raise FileNotFoundError(f"{files.name}: no slow-mode result at {path}")
+        slow = ComponentResult.load(path)
         logger.info("Slow modes from %s (%s, lag %s frames); using %d ICs with "
-                    "eigenvalues %s", args.slow_modes, slow.method, slow.lag_frames,
+                    "eigenvalues %s", path, slow.method, slow.lag_frames,
                     args.n_slow, np.round(slow.eigenvalues[:args.n_slow], 3))
 
     res = extract_features(
@@ -110,8 +111,8 @@ def main(argv=None):
         temperature=args.temperature, dt_ps=args.dt_ps, acf=not args.no_acf,
         acf_max_lag_ps=args.acf_max_lag_ps, acf_segment=args.acf_segment, vel_u=vel_u,
         vdos_edges=tuple(args.vdos_edges) + (None,), slow_result=slow, n_slow=args.n_slow,
-        n_stiff_modes=args.n_stiff_modes, seq_cut=args.seq_cut,
-        edge_z=args.edge_z, chis=tuple(args.chis))
+        n_stiff_modes=args.n_stiff_modes, seq_cut=args.seq_cut, edge_z=args.edge_z,
+        chis=tuple(args.chis))
 
     res.write_tsv(f"{prefix}.features.tsv")
     res.write_columns(f"{prefix}.columns.tsv")
@@ -121,6 +122,15 @@ def main(argv=None):
     unstable = [r[0] for r in res.stability() if np.isfinite(r[3]) and r[3] < 0.5]
     logger.info("Wrote %s.features.tsv; features with half-split Spearman < 0.5: %s",
                 prefix, ", ".join(unstable) or "none")
+
+
+def main(argv=None):
+    p, args = parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(name)s %(levelname)s: %(message)s")
+    if args.slow_modes and args.all_systems and "{system}" not in args.slow_modes:
+        p.error("with --all-systems, --slow-modes must contain {system}")
+    run_for_systems(p, args, run_system)
 
 
 if __name__ == "__main__":

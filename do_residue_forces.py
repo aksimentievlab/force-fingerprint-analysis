@@ -3,7 +3,7 @@ import argparse
 import logging
 
 from forceca import provenance
-from forceca.config import PATH_TO_SYSTEM, get_system
+from forceca.cli import add_system_arguments, run_for_systems
 from forceca.residue_forces import extract_chi_torques, find_chi_torsions, virial_check
 from forceca.trajectory import open_universes
 
@@ -12,7 +12,7 @@ logger = logging.getLogger("do_residue_forces")
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(prog="do_residue_forces", description=__doc__)
-    p.add_argument("system", choices=list(PATH_TO_SYSTEM))
+    add_system_arguments(p)
     p.add_argument("--virial", action="store_true", help="run the virial check")
     p.add_argument("--chi", action="store_true", help="extract chi1/chi2 torques")
     p.add_argument("--virial-level", choices=["residue", "atom"], default="residue")
@@ -29,7 +29,7 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if not (args.virial or args.chi):
         args.virial = args.chi = True
-    return args
+    return p, args
 
 
 def common_params(args) -> dict:
@@ -46,15 +46,18 @@ def up_to_date(prefix: str, inputs: list, args) -> bool:
     return True
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(name)s %(levelname)s: %(message)s")
-    files = get_system(args.system)
+def run_system(args) -> None:
+    files = args.files
     inputs = [files.psf, files.coord_dcd, files.force_dcd]
-    force_u, coord_u = open_universes(files, "force")
     frames = dict(start=args.start, stop=args.stop, stride=args.stride,
                   coord_stride=args.coord_stride)
+    universes = None
+
+    def open_once():
+        nonlocal universes
+        if universes is None:
+            universes = open_universes(files, "force")
+        return universes
 
     if args.virial:
         params = {"analysis": "virial", "level": args.virial_level, "selection":
@@ -62,6 +65,7 @@ def main(argv=None):
         prefix = provenance.output_prefix(f"virial-{args.virial_level}-{args.stride}",
                                           params, args.output_root)
         if not up_to_date(prefix, inputs, args):
+            force_u, coord_u = open_once()
             res = virial_check(force_u, coord_u, files.selection, level=args.virial_level,
                                temperature=args.temperature, **frames)
             res.save(f"{prefix}.virial.txt")
@@ -73,12 +77,20 @@ def main(argv=None):
                   files.selection, **common_params(args)}
         prefix = provenance.output_prefix(f"chi-{args.stride}", params, args.output_root)
         if not up_to_date(prefix, inputs, args):
+            force_u, coord_u = open_once()
             torsions, skipped = find_chi_torsions(coord_u, files.selection, args.chis)
             res = extract_chi_torques(force_u, coord_u, torsions,
                                       temperature=args.temperature, **frames)
             res.save(prefix)
             provenance.write(prefix, provenance.collect(
                 params, inputs, {"n_torsions": len(torsions), "skipped": skipped}))
+
+
+def main(argv=None):
+    p, args = parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(name)s %(levelname)s: %(message)s")
+    run_for_systems(p, args, run_system)
 
 
 if __name__ == "__main__":
