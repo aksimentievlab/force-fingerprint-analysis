@@ -1,6 +1,8 @@
 """Extract per-residue features from force (and optional velocity) trajectories to TSV."""
 import argparse
 import logging
+import os
+from glob import glob
 from pathlib import Path
 
 import numpy as np
@@ -37,8 +39,10 @@ def parse_args(argv=None):
     p.add_argument("--vdos-edges", type=float, nargs="+", default=[0, 1, 3],
                    help="band edges in THz; the last band runs to the Nyquist frequency")
     p.add_argument("--slow-modes", default=None,
-                   help="components.npz from a residue-mode coordinate PCA->TICA run; "
-                        "may contain {system}, e.g. pcatica-..._abcd1234/{system}.components.npz")
+                   help="components.npz from a residue-mode coordinate PCA->TICA run; may "
+                        "contain {system} and wildcards, e.g. "
+                        "'pcatica-10-100-1000-res-coor_*/{system}.components.npz' "
+                        "(must match exactly one file)")
     p.add_argument("--n-slow", type=int, default=5,
                    help="number of slow ICs to use (choose from --validate output)")
     p.add_argument("--n-stiff-modes", type=int, default=10)
@@ -48,6 +52,10 @@ def parse_args(argv=None):
                    help="significance threshold (noise-calibrated z) for coupling-network "
                         "edges used in partner counts and betweenness")
     p.add_argument("--chis", type=int, nargs="*", default=[1, 2], choices=[1, 2])
+    p.add_argument("--directional", action="store_true",
+                   help="also split stiffness, force kurtosis, force ACF and velocity bands "
+                        "into components along and perpendicular to the chain tangent, and "
+                        "add the longitudinal share of coupling")
     p.add_argument("-o", "--output-root", default=".")
     p.add_argument("--recompute", action="store_true")
     p.add_argument("--verbose", action="store_true")
@@ -55,7 +63,19 @@ def parse_args(argv=None):
 
 
 def slow_modes_path(args):
-    return Path(args.slow_modes.format(system=args.system)) if args.slow_modes else None
+    """Resolve --slow-modes for this system: fill {system}, expand wildcards."""
+    if not args.slow_modes:
+        return None
+    pattern = args.slow_modes.format(system=args.system)
+    if not any(ch in pattern for ch in "*?["):
+        return Path(pattern)
+    matches = sorted(glob(pattern))
+    if len(matches) != 1:
+        raise FileNotFoundError(
+            f"{args.system}: --slow-modes pattern {pattern!r} matched "
+            f"{len(matches)} files{': ' + ', '.join(matches) if matches else ''}; "
+            "it must match exactly one (add more of the directory name to narrow it)")
+    return Path(matches[0])
 
 
 def run_params(args, files) -> dict:
@@ -63,6 +83,8 @@ def run_params(args, files) -> dict:
               ("system", "start", "stop", "sample_stride", "coord_stride", "temperature",
                "dt_ps", "n_stiff_modes", "seq_cut", "edge_z")}
     params.update(selection=files.selection, chis=sorted(args.chis), acf=not args.no_acf)
+    if args.directional:
+        params.update(directional=True)
     if not args.no_acf:
         params.update(acf_max_lag_ps=args.acf_max_lag_ps)
     if not args.no_acf or args.vdos:
@@ -70,7 +92,9 @@ def run_params(args, files) -> dict:
     if args.vdos:
         params.update(vdos_edges=args.vdos_edges)
     if args.slow_modes:
-        params.update(slow_modes=str(slow_modes_path(args).resolve()), n_slow=args.n_slow)
+        # hash the pattern, not the resolved file: one output directory per settings for
+        # all systems; the resolved file is tracked through the input fingerprints
+        params.update(slow_modes=os.path.abspath(args.slow_modes), n_slow=args.n_slow)
     return params
 
 
@@ -83,6 +107,8 @@ def run_system(args) -> None:
 
     params = run_params(args, files)
     readable = f"residue-features-s{args.sample_stride}"
+    if args.directional:
+        readable += "-dir"
     if args.slow_modes:
         readable += f"-slow{args.n_slow}"
     prefix = provenance.output_prefix(readable, params, args.output_root)
@@ -112,7 +138,7 @@ def run_system(args) -> None:
         acf_max_lag_ps=args.acf_max_lag_ps, acf_segment=args.acf_segment, vel_u=vel_u,
         vdos_edges=tuple(args.vdos_edges) + (None,), slow_result=slow, n_slow=args.n_slow,
         n_stiff_modes=args.n_stiff_modes, seq_cut=args.seq_cut, edge_z=args.edge_z,
-        chis=tuple(args.chis))
+        chis=tuple(args.chis), directional=args.directional)
 
     res.write_tsv(f"{prefix}.features.tsv")
     res.write_columns(f"{prefix}.columns.tsv")

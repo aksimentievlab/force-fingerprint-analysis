@@ -22,6 +22,11 @@ Feature groups (column names and units in COLUMNS; `describe_columns` writes the
 - Optional velocity spectrum: fraction of residue velocity power per frequency band.
 - Optional slow modes from a coordinate PCA->TICA result: participation, amplitude,
   and the slow mean force (regression of block-averaged forces onto the ICs).
+- Optional directional split (`directional=True`): stiffness, force kurtosis, force ACF
+  and velocity bands along the local chain tangent (_par) and perpendicular to it
+  (_perp, averaged over the two perpendicular directions), plus the longitudinal share
+  of residue-residue coupling. The tangent component carries most of the covalent
+  peptide-link forces; the perpendicular one is more environment-dominated.
 
 Equal-time features use every `sample_stride`-th frame; time-correlation features use
 every frame. All features are also computed on each half of the trajectory, and the
@@ -74,6 +79,19 @@ COLUMNS = {
     "facf_int": ("ps", "integral of the normalized force ACF up to its zero crossing"),
     "facf_lobe": ("1", "minimum of the normalized force ACF after the zero crossing (cage rebound)"),
     "facf_lobe_t": ("ps", "time of facf_lobe"),
+    "stiff_par": ("kcal/mol/A^2", "<(t.dF)^2>/kT along the chain tangent t = CA(i-1)->CA(i+1)"),
+    "stiff_perp": ("kcal/mol/A^2", "stiffness per direction perpendicular to the chain tangent"),
+    "force_kurtosis_par": ("1", "excess kurtosis of the force component along the chain tangent"),
+    "force_kurtosis_perp": ("1", "Mardia excess kurtosis of the 2D perpendicular force; 0 = Gaussian"),
+    "facf_t0_par": ("ps", "facf_t0 for the force component along the chain tangent"),
+    "facf_int_par": ("ps", "facf_int along the chain tangent"),
+    "facf_lobe_par": ("1", "facf_lobe along the chain tangent"),
+    "facf_lobe_t_par": ("ps", "facf_lobe_t along the chain tangent"),
+    "facf_t0_perp": ("ps", "facf_t0 for the force perpendicular to the chain tangent"),
+    "facf_int_perp": ("ps", "facf_int perpendicular to the chain tangent"),
+    "facf_lobe_perp": ("1", "facf_lobe perpendicular to the chain tangent"),
+    "facf_lobe_t_perp": ("ps", "facf_lobe_t perpendicular to the chain tangent"),
+    "coupling_long_frac": ("1", "share of squared coupling along the residue-residue axis (central-force-like; 1/3 if isotropic)"),
     "slow_participation": ("1", "eigenvalue-weighted share of the slow coordinate modes (sums to 1)"),
     "slow_amplitude": ("A^2", "sum of squared 1-sigma slow-mode pattern amplitudes"),
     "slow_mean_force": ("kcal/mol/A", "magnitude of block-averaged force change per 1 sigma of the slow ICs"),
@@ -91,6 +109,8 @@ class ResidueTable:
     idx_c: np.ndarray
     idx_cb: np.ndarray
     seq_sep: np.ndarray       # (N, N); large across segments
+    prev_row: np.ndarray = None   # row of the preceding residue in the chain, -1 if none
+    next_row: np.ndarray = None
 
     @property
     def n(self) -> int:
@@ -116,11 +136,20 @@ def residue_table(sites: SiteReader) -> ResidueTable:
         raise ValueError("Every residue needs N, CA and C atoms for its local frame")
     same = np.equal.outer(seg, seg)
     sep = np.where(same, np.abs(np.subtract.outer(resid, resid)), 10 ** 6)
+    n = len(residues)
+    # bonded neighbours: same segment and consecutive resid (a gap counts as a chain end)
+    linked = np.array([seg[i] == seg[i + 1] and resid[i + 1] - resid[i] == 1
+                       for i in range(n - 1)], dtype=bool)
+    prev_row = np.full(n, -1)
+    next_row = np.full(n, -1)
+    prev_row[1:][linked] = np.arange(n - 1)[linked]
+    next_row[:-1][linked] = np.arange(1, n)[linked]
     return ResidueTable(
         ids={"segid": seg, "resid": list(resid), "resname": [r.resname for r in residues],
              "terminus": term},
         resindex=np.array([r.resindex for r in residues]),
-        idx_n=idx["N"], idx_ca=idx["CA"], idx_c=idx["C"], idx_cb=idx["CB"], seq_sep=sep)
+        idx_n=idx["N"], idx_ca=idx["CA"], idx_c=idx["C"], idx_cb=idx["CB"], seq_sep=sep,
+        prev_row=prev_row, next_row=next_row)
 
 
 def local_frames(X: np.ndarray, tab: ResidueTable) -> np.ndarray:
@@ -134,20 +163,48 @@ def local_frames(X: np.ndarray, tab: ResidueTable) -> np.ndarray:
     return np.stack([e1, e2, e3], axis=2)
 
 
+def chain_frames(n_pos, ca_pos, c_pos, tab: ResidueTable) -> np.ndarray:
+    """(N, 3, 3) per-residue frames; columns: chain tangent t, normal, binormal.
+
+    t = unit(CA(i+1) - CA(i-1)), one-sided at chain ends. The normal is the part of
+    CA(i) - mid(CA(i-1), CA(i+1)) perpendicular to t (bend direction); where that is
+    undefined (ends) or tiny, the N-CA-C plane normal is used instead.
+    """
+    i = np.arange(tab.n)
+    has_p, has_n = tab.prev_row >= 0, tab.next_row >= 0
+    p = np.where(has_p, tab.prev_row, i)
+    q = np.where(has_n, tab.next_row, i)
+    t = ca_pos[q] - ca_pos[p]
+    lone = ~(has_p | has_n)
+    t[lone] = c_pos[lone] - ca_pos[lone]                 # isolated residue: CA->C
+    t /= np.linalg.norm(t, axis=1, keepdims=True)
+
+    bend = ca_pos - 0.5 * (ca_pos[p] + ca_pos[q])
+    plane = np.cross(c_pos - ca_pos, n_pos - ca_pos)
+    use_plane = ~(has_p & has_n)
+    bend = bend - (bend * t).sum(1, keepdims=True) * t
+    small = np.linalg.norm(bend, axis=1) < 0.1
+    nrm = np.where((use_plane | small)[:, None], plane, bend)
+    nrm = nrm - (nrm * t).sum(1, keepdims=True) * t
+    nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+    return np.stack([t, nrm, np.cross(t, nrm)], axis=2)
+
+
 # ------------------------------------------------------------- time-series helpers
 
 class SegmentSpectra:
     """Per-site ACF or PSD of 3-vectors over contiguous segments, kept per half."""
 
     def __init__(self, n_sites: int, segment: int, mid_frame: int, kind: str,
-                 max_lag: Optional[int] = None):
+                 max_lag: Optional[int] = None, components: bool = False):
         self.kind, self.segment, self.mid = kind, segment, mid_frame
+        self.components = components
         self.max_lag = max_lag
         self.buf = np.empty((segment, n_sites, 3))
         self.fill = 0
         self.first = self.last = None
         size = max_lag if kind == "acf" else segment // 2 + 1
-        self.acc = np.zeros((2, size, n_sites))
+        self.acc = np.zeros((2, size, n_sites) + ((3,) if components else ()))
         self.count = np.zeros(2, dtype=int)
 
     def add(self, values: np.ndarray, frame: int) -> None:
@@ -166,11 +223,13 @@ class SegmentSpectra:
         seg = self.buf - self.buf.mean(axis=0)
         if self.kind == "acf":
             f = np.fft.rfft(seg, 2 * S, axis=0)
-            c = np.fft.irfft((f * f.conj()).real.sum(-1), 2 * S, axis=0)[:self.max_lag]
-            c /= (S - np.arange(self.max_lag))[:, None]
+            c = np.fft.irfft((f * f.conj()).real, 2 * S, axis=0)[:self.max_lag]
+            c /= (S - np.arange(self.max_lag))[:, None, None]
         else:
             f = np.fft.rfft(seg * np.hanning(S)[:, None, None], axis=0)
-            c = (np.abs(f) ** 2).sum(-1)
+            c = np.abs(f) ** 2
+        if not self.components:
+            c = c.sum(-1)
         h = 0 if self.first < self.mid else 1
         self.acc[h] += c
         self.count[h] += 1
@@ -181,11 +240,12 @@ class SegmentSpectra:
         return self.acc[list(halves)].sum(0) / n if n else None
 
 
-def acf_features(acf: Optional[np.ndarray], n_sites: int, dt: float) -> dict:
+def acf_features(acf: Optional[np.ndarray], n_sites: int, dt: float,
+                 suffix: str = "") -> dict:
     keys = ["facf_t0", "facf_int", "facf_lobe", "facf_lobe_t"]
     out = {k: np.full(n_sites, np.nan) for k in keys}
     if acf is None:
-        return out
+        return {k + suffix: v for k, v in out.items()}
     acf = acf / acf[0]
     for j in range(n_sites):
         neg = np.nonzero(acf[:, j] < 0)[0]
@@ -199,7 +259,7 @@ def acf_features(acf: Optional[np.ndarray], n_sites: int, dt: float) -> dict:
         out["facf_int"][j] = _trapezoid(acf[:z, j], dx=dt) if z > 1 else 0.0
         out["facf_lobe"][j] = acf[lobe, j]
         out["facf_lobe_t"][j] = lobe * dt
-    return out
+    return {k + suffix: v for k, v in out.items()}
 
 
 def band_names(edges) -> list:
@@ -209,8 +269,8 @@ def band_names(edges) -> list:
 
 
 def psd_features(psd: Optional[np.ndarray], n_sites: int, dt: float, segment: int,
-                 edges) -> dict:
-    names = band_names(edges)
+                 edges, suffix: str = "") -> dict:
+    names = [n + suffix for n in band_names(edges)]
     if psd is None:
         return {k: np.full(n_sites, np.nan) for k in names}
     freq = np.fft.rfftfreq(segment, dt)                      # THz for dt in ps
@@ -274,11 +334,12 @@ class SlowModeForces:
 # --------------------------------------------------------------- equal-time features
 
 def _mardia_excess(d: np.ndarray) -> np.ndarray:
-    """Mardia multivariate kurtosis minus its Gaussian value (15 in 3D), per site."""
+    """Mardia multivariate kurtosis minus its Gaussian value p(p+2), per site."""
     cov = np.einsum("tni,tnj->nij", d, d) / len(d)
-    inv = np.linalg.inv(cov)
+    inv = np.linalg.pinv(cov)            # robust to degenerate (e.g. frozen) sites
     m = np.einsum("tni,nij,tnj->tn", d, inv, d)
-    return (m ** 2).mean(axis=0) - 15.0
+    p = d.shape[-1]
+    return (m ** 2).mean(axis=0) - p * (p + 2)
 
 
 def _betweenness(K: np.ndarray) -> np.ndarray:
@@ -297,7 +358,7 @@ def _betweenness(K: np.ndarray) -> np.ndarray:
 
 
 def equal_time_features(F_al, P_al, F_loc, cb_loc, tab: ResidueTable, kT: float,
-                        seq_cut: int, n_stiff_modes: int, edge_z: float):
+                        seq_cut: int, n_stiff_modes: int, edge_z: float, F_dir=None):
     """Features from sampled frames. Returns (columns dict, arrays dict)."""
     n, N, _ = F_al.shape
     F_al, P_al, F_loc = (np.asarray(a, dtype=np.float64) for a in (F_al, P_al, F_loc))
@@ -355,6 +416,29 @@ def equal_time_features(F_al, P_al, F_loc, cb_loc, tab: ResidueTable, kT: float,
         cols["coupling_partners"] = np.where(
             K.sum(1) > 0, K.sum(1) ** 2 / (K ** 2).sum(1), 0.0)
     cols["coupling_betweenness"] = _betweenness(K)
+    if F_dir is not None:
+        # Directional split in the chain frame: tangent (_par) vs perpendicular (_perp).
+        F_dir = np.asarray(F_dir, dtype=np.float64)
+        dpar = F_dir[..., 0] - F_dir[..., 0].mean(0)
+        dperp = F_dir[..., 1:] - F_dir[..., 1:].mean(0)
+        cols["stiff_par"] = (dpar ** 2).mean(0) * n / (n - 1) / kT
+        cols["stiff_perp"] = (dperp ** 2).sum(-1).mean(0) * n / (n - 1) / (2 * kT)
+        cols["force_kurtosis_par"] = (dpar ** 4).mean(0) / (dpar ** 2).mean(0) ** 2 - 3
+        cols["force_kurtosis_perp"] = _mardia_excess(dperp)
+        # Longitudinal share of coupling: project each block on the axis between the two
+        # residues (aligned mean positions); unbiased via the same two-half product.
+        rbar = P_al.mean(axis=0)
+        axis = rbar[None, :, :] - rbar[:, None, :]
+        with np.errstate(invalid="ignore"):
+            axis /= np.linalg.norm(axis, axis=2, keepdims=True)
+        axis = np.nan_to_num(axis)
+        long_a = np.einsum("ija,ijab,ijb->ij", axis, blocks(CA), axis)
+        long_b = np.einsum("ija,ijab,ijb->ij", axis, blocks(CB), axis)
+        S_long = long_a * long_b
+        np.fill_diagonal(S_long, 0.0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cols["coupling_long_frac"] = np.clip(S_long.sum(1) / total, 0, 1)
+
     evals, evecs = np.linalg.eigh(C)
     k = min(n_stiff_modes, 3 * N)
     top = evecs[:, -k:].reshape(N, 3, k)
@@ -436,8 +520,10 @@ class FeatureResult:
             for c in ID_COLUMNS:
                 fh.write(f"{c}\t\tresidue identifier\n")
             for c in self.columns:
+                where = (" along the chain tangent" if c.endswith("_par") else
+                         " perpendicular to the chain tangent" if c.endswith("_perp") else "")
                 units, desc = COLUMNS.get(c, ("1", "fraction of residue velocity power in "
-                                                   "this band (aliasing above Nyquist)"))
+                                                   f"this band{where} (aliasing above Nyquist)"))
                 fh.write(f"{c}\t{units}\t{desc}\n")
 
     def write_stability(self, path) -> None:
@@ -455,7 +541,8 @@ def extract_features(force_u: mda.Universe, coord_u: mda.Universe, selection: st
                      vel_u: Optional[mda.Universe] = None, vdos_edges=(0, 1, 3, None),
                      slow_result: Optional[ComponentResult] = None, n_slow: int = 5,
                      n_stiff_modes: int = 10, seq_cut: int = 4,
-                     edge_z: float = 4.0, chis=(1, 2)) -> FeatureResult:
+                     edge_z: float = 4.0, chis=(1, 2),
+                     directional: bool = False) -> FeatureResult:
     kT = KB * temperature
     frc = SiteReader(force_u, selection, True, "sum")
     pos = SiteReader(coord_u, selection, True, "mean")
@@ -481,6 +568,12 @@ def extract_features(force_u: mda.Universe, coord_u: mda.Universe, selection: st
     max_lag = min(int(round(acf_max_lag_ps / dt)) + 1, segment // 2)
     facf = SegmentSpectra(N, segment, mid, "acf", max_lag) if acf else None
     vpsd = SegmentSpectra(N, segment, mid, "psd") if vel is not None else None
+    dacf = (SegmentSpectra(N, segment, mid, "acf", max_lag, components=True)
+            if acf and directional else None)
+    dpsd = (SegmentSpectra(N, segment, mid, "psd", components=True)
+            if vel is not None and directional else None)
+    if directional:
+        bb_n, bb_ca, bb_c = (coord_u.atoms[ix] for ix in (tab.idx_n, tab.idx_ca, tab.idx_c))
     slow = SlowModeForces(slow_result, n_slow, N) if slow_result is not None else None
 
     torsions = find_chi_torsions(coord_u, selection, chis)[0] if chis else []
@@ -492,6 +585,7 @@ def extract_features(force_u: mda.Universe, coord_u: mda.Universe, selection: st
     F_al_s = np.empty((n_s, N, 3), np.float32)
     P_al_s = np.empty((n_s, N, 3), np.float32)
     F_loc_s = np.empty((n_s, N, 3), np.float32)
+    F_dir_s = np.empty((n_s, N, 3), np.float32) if directional else None
     tau_s = np.empty((n_s, len(torsions)))
     ang_s = np.empty((n_s, len(torsions)))
     has_cb = tab.idx_cb >= 0
@@ -512,12 +606,22 @@ def extract_features(force_u: mda.Universe, coord_u: mda.Universe, selection: st
             vpsd.add(vel() @ R, f)
         if slow is not None:
             slow.add(F_al, f)
+        if directional:
+            # raw (lab-frame) forces and positions share a frame, so no alignment needed
+            Fr = chain_frames(bb_n.positions, bb_ca.positions, bb_c.positions, tab)
+            F_dir = np.einsum("ni,nij->nj", F, Fr)
+            if dacf is not None:
+                dacf.add(F_dir, f)
+            if dpsd is not None:
+                dpsd.add(np.einsum("ni,nij->nj", vel(), Fr), f)
         if (f - start) % sample_stride == 0:
             k = (f - start) // sample_stride
             X = coord_u.atoms.positions.astype(np.float64)
             Q = local_frames(X, tab)
             F_al_s[k], P_al_s[k] = F_al, (P - cp) @ R + cr
             F_loc_s[k] = np.einsum("ni,nij->nj", F, Q)
+            if directional:
+                F_dir_s[k] = F_dir
             cb = X[tab.idx_cb[has_cb]] - X[tab.idx_ca[has_cb]]
             cb = np.einsum("ni,nij->nj", cb, Q[has_cb])
             cb_acc[has_cb] += cb / np.linalg.norm(cb, axis=1, keepdims=True)
@@ -531,7 +635,8 @@ def extract_features(force_u: mda.Universe, coord_u: mda.Universe, selection: st
 
     def compute(sl, halves):
         cols, arrays = equal_time_features(F_al_s[sl], P_al_s[sl], F_loc_s[sl], cb_loc, tab,
-                                           kT, seq_cut, n_stiff_modes, edge_z)
+                                           kT, seq_cut, n_stiff_modes, edge_z,
+                                           F_dir_s[sl] if directional else None)
         cols = {**virial_columns(F_al_s[sl], P_al_s[sl], temperature), **cols}
         cols.update(chi_columns(tau_s[sl], ang_s[sl], [t.label for t in torsions],
                                 torsion_rows, N, temperature))
@@ -539,6 +644,16 @@ def extract_features(force_u: mda.Universe, coord_u: mda.Universe, selection: st
             cols.update(acf_features(facf.mean(halves), N, dt))
         if vpsd is not None:
             cols.update(psd_features(vpsd.mean(halves), N, dt, segment, vdos_edges))
+        if dacf is not None:
+            a = dacf.mean(halves)
+            cols.update(acf_features(None if a is None else a[..., 0], N, dt, "_par"))
+            cols.update(acf_features(None if a is None else a[..., 1:].sum(-1), N, dt, "_perp"))
+        if dpsd is not None:
+            a = dpsd.mean(halves)
+            cols.update(psd_features(None if a is None else a[..., 0], N, dt, segment,
+                                     vdos_edges, "_par"))
+            cols.update(psd_features(None if a is None else a[..., 1:].sum(-1), N, dt,
+                                     segment, vdos_edges, "_perp"))
         return cols, arrays
 
     columns, arrays = compute(slice(None), (0, 1))
@@ -548,12 +663,17 @@ def extract_features(force_u: mda.Universe, coord_u: mda.Universe, selection: st
     if facf is not None and facf.mean() is not None:
         arrays["force_acf"] = facf.mean() / facf.mean()[0]
         arrays["force_acf_lag_ps"] = np.arange(max_lag) * dt
+    if dacf is not None and dacf.mean() is not None:
+        a = dacf.mean()
+        arrays["force_acf_par"] = a[..., 0] / a[0, :, 0]
+        arrays["force_acf_perp"] = a[..., 1:].sum(-1) / a[0, :, 1:].sum(-1)
     if vpsd is not None and vpsd.mean() is not None:
         arrays["velocity_psd"] = vpsd.mean()
         arrays["velocity_psd_freq_THz"] = np.fft.rfftfreq(segment, dt)
 
     meta = {"n_residues": N, "n_sampled_frames": n_s, "dt_ps": dt, "frames": [start, stop],
             "n_chi_torsions": len(torsions), "acf_segment": segment, "acf_max_lag": max_lag,
+            "directional": directional,
             "acf_segments_per_half": facf.count.tolist() if facf else None,
             "median_virial_ratio": float(np.nanmedian(columns["virial_ratio"]))}
     if facf is not None and facf.count.min() == 0:

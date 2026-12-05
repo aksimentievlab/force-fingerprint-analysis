@@ -45,7 +45,12 @@ def run_for_systems(p: argparse.ArgumentParser, args, run_one) -> None:
         except KeyError as e:
             p.error(e.args[0])
         args.system = args.files.name
-        run_one(args)
+        try:
+            run_one(args)
+        except (FileNotFoundError, KeyError, ValueError) as e:
+            logger.error("%s failed: %s", args.system, e)
+            logger.debug("Traceback:", exc_info=True)
+            sys.exit(1)
         return
 
     dirs = done_systems(args.root)

@@ -63,8 +63,8 @@ unchanged. In `do_tica.py`, a cached decomposition is reused, validation reruns 
 its output is missing, and animations are rewritten only if `--peak-displacement`
 changed. A failing system is logged and skipped; the batch exits with status 1 if any
 failed. `--recompute` forces everything. For `calc_features.py --slow-modes`, use a
-`{system}` placeholder, e.g.
-`--slow-modes "pcatica-10-100-1000-res-coor_842fa123/{system}.components.npz"`.
+`{system}` placeholder and a wildcard for the hash, e.g.
+`--slow-modes "pcatica-10-100-1000-res-coor_*/{system}.components.npz"`.
 
 ## Component analysis: `do_tica.py`
 
@@ -286,13 +286,14 @@ frames (default 4096). Check the `dt` reported in the log, or pass `--dt-ps 0.06
 | `--no-acf` | off | skip force-ACF features (then only sampled frames are read) |
 | `--acf-max-lag-ps`, `--acf-segment` | 6, 4096 | ACF range and segment length |
 | `--vdos`, `--vdos-edges` | off, `0 1 3` | velocity power per band (THz; last band runs to Nyquist) |
-| `--slow-modes`, `--n-slow` | none, 5 | `components.npz` from a residue-mode coordinate PCA→TICA run, and how many validated ICs to use |
+| `--slow-modes`, `--n-slow` | none, 5 | `components.npz` from a residue-mode coordinate PCA→TICA run, and how many validated ICs to use; may contain `{system}` and wildcards (see below) |
+| `--directional` | off | also split features along / perpendicular to the chain tangent (see below) |
 | `--n-stiff-modes` | 10 | force PCA modes for `stiff_mode_participation` |
 | `--seq-cut` | 4 | sequence separation counted as long range |
 | `--edge-z` | 4 | significance threshold for coupling-network edges |
 | `--chis` | `1 2` | side-chain torsions |
 
-Outputs, in `residue-features-s<stride>[-slow<k>]_<hash>/`:
+Outputs, in `residue-features-s<stride>[-dir][-slow<k>]_<hash>/`:
 
 | File | Contents |
 |---|---|
@@ -316,6 +317,29 @@ Outputs, in `residue-features-s<stride>[-slow<k>]_<hash>/`:
 | Force ACF | `facf_t0`, `facf_int`, `facf_lobe`, `facf_lobe_t` | decorrelation time, positive-lobe integral, cage-rebound depth and time |
 | Velocity spectrum | `vdos_<lo>_<hi>THz` | fraction of power per band; affected by aliasing above Nyquist (8.3 THz at 60 fs) |
 | Slow modes | `slow_participation`, `slow_amplitude`, `slow_mean_force` | from validated coordinate ICs; slow mean force = block-averaged forces regressed onto them |
+
+**Directional split (`--directional`).** Each frame, every residue gets a chain frame:
+the tangent t = CA(i−1)→CA(i+1) (one-sided at chain ends and gaps) and two perpendicular
+directions. Features with `_par` use the force component along t, `_perp` the
+perpendicular plane (averaged per direction): `stiff_par`/`stiff_perp`,
+`force_kurtosis_par`/`_perp`, the four force-ACF features, and velocity bands with
+`--vdos`. The tangent component carries most of the covalent peptide-link forces; the
+perpendicular one is more environment-dominated, so this is a cheap partial substitute
+for a nonbonded-only rerun. `coupling_long_frac` is the share of squared coupling
+along the axis between the two residues: ≈1 for central, contact-like coupling, ≈1/3
+for isotropic coupling. For a central pair potential the longitudinal part reflects the
+contact's curvature and the transverse part its tension. Projections onto fixed axes
+avoid the eigenvector ambiguity of `stiff_max_frac`/`stiff_axis_cb_cos` for nearly
+isotropic tensors. Check `stability.tsv` and the correlation between `_par` and `_perp`
+versions before keeping both.
+
+**Slow modes for many systems.** `--slow-modes` takes a `{system}` placeholder and
+wildcards, so the hash in a `do_tica.py` directory name need not be typed:
+`--slow-modes "pcatica-10-100-1000-res-coor_*/{system}.components.npz"`. The pattern
+must match exactly one file per system; if several runs share the readable name
+(different `--epsilon`, say), add more of the directory name. The pattern, not the
+resolved path, goes into the settings hash, so all systems share one output directory;
+the resolved file is recorded among the inputs, and a change to it triggers a recompute.
 
 **Coupling noise.** Block norms of a noisy covariance are biased upward, and summed over
 all residues that bias swamps sparse couplings. The extractor therefore estimates each
