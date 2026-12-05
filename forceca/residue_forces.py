@@ -184,6 +184,7 @@ DELTA = {"ARG": ["CD"], "ASN": ["OD1"], "ASP": ["OD1"], "GLN": ["CD"], "GLU": ["
 class ChiTorsion:
     label: str
     chi: int
+    resindex: int          # universe residue index
     axis: tuple            # (a, b): rotation about a->b, moving atoms on b's side
     dihedral: tuple        # 4 atom indices defining the chi angle
     moving: np.ndarray     # universe atom indices rotated by this torsion
@@ -241,7 +242,8 @@ def find_chi_torsions(universe: mda.Universe, selection: str, chis=(1, 2)):
             if moving is None:
                 skipped.append((f"{lab}:chi{chi}", "side chain bonded outside residue"))
                 continue
-            torsions.append(ChiTorsion(f"{lab}:chi{chi}", chi, (a.index, b.index),
+            torsions.append(ChiTorsion(f"{lab}:chi{chi}", chi, int(res.resindex),
+                                       (a.index, b.index),
                                        tuple(x.index for x in dih), moving))
     logger.info("Found %d chi torsions; skipped %d", len(torsions), len(skipped))
     for lab, why in skipped:
@@ -282,6 +284,8 @@ class ChiTorques:
             rms=np.sqrt((t ** 2).mean(axis=0)),
             stiffness=(t ** 2).mean(axis=0) / (KB * self.temperature),  # kcal/mol/rad^2
             excess_kurtosis=(tc ** 4).mean(axis=0) / var ** 2 - 3,
+            angle_circstd=np.degrees(np.sqrt(-2 * np.log(np.abs(
+                np.exp(1j * np.radians(self.angle)).mean(axis=0))))),
         )
         return self.stats
 
@@ -301,40 +305,51 @@ class ChiTorques:
                 fh.write(lab + " " + " ".join(f"{self.stats[k][j]:.4f}" for k in keys) + "\n")
 
 
-def extract_chi_torques(force_u: mda.Universe, coord_u: mda.Universe, torsions,
-                        start: int = 0, stop=None, stride: int = 1, coord_stride: int = 1,
-                        temperature: float = 300.0) -> ChiTorques:
-    """Torque about each chi axis from the forces on the atoms it rotates.
+class ChiCalculator:
+    """Per-frame chi torques and angles for a fixed set of torsions.
 
     tau = e . sum_i (r_i - r_b) x F_i over moving atoms, e = unit(r_b - r_a). Bond and
     angle forces drop out (the rotation preserves them), as do forces internal to the
     moving group; <tau^2> = kT <d2U/dchi2> exactly. Sign: tau = -dU/dchi for the IUPAC
-    chi angle.
+    chi angle. X and F are full-universe positions and forces from the same step.
     """
-    n_t = len(torsions)
-    tid = np.concatenate([np.full(len(t.moving), j) for j, t in enumerate(torsions)])
-    mov = np.concatenate([t.moving for t in torsions])
-    a = np.array([t.axis[0] for t in torsions])
-    b = np.array([t.axis[1] for t in torsions])
-    dih = np.array([t.dihedral for t in torsions])          # (n_t, 4)
-    b_of = b[tid]
+
+    def __init__(self, torsions):
+        self.n = len(torsions)
+        self.labels = [t.label for t in torsions]
+        self.tid = np.concatenate([np.full(len(t.moving), j) for j, t in enumerate(torsions)])
+        self.mov = np.concatenate([t.moving for t in torsions])
+        self.a = np.array([t.axis[0] for t in torsions])
+        self.b = np.array([t.axis[1] for t in torsions])
+        self.dih = np.array([t.dihedral for t in torsions])
+        self.b_of = self.b[self.tid]
+
+    def __call__(self, X: np.ndarray, F: np.ndarray):
+        e = X[self.b] - X[self.a]
+        e /= np.linalg.norm(e, axis=1, keepdims=True)
+        per_atom = (np.cross(X[self.mov] - X[self.b_of], F[self.mov]) * e[self.tid]).sum(1)
+        torque = np.bincount(self.tid, weights=per_atom, minlength=self.n)
+        angle = _dihedral(*(X[self.dih[:, k]] for k in range(4)))
+        return torque, angle
+
+
+def extract_chi_torques(force_u: mda.Universe, coord_u: mda.Universe, torsions,
+                        start: int = 0, stop=None, stride: int = 1, coord_stride: int = 1,
+                        temperature: float = 300.0) -> ChiTorques:
+    """Chi torques and angles over a frame range (see ChiCalculator)."""
+    calc = ChiCalculator(torsions)
     n = _n_frames(len(force_u.trajectory), start, stop, stride)
-    torque = np.empty((n, n_t))
-    angle = np.empty((n, n_t))
+    torque = np.empty((n, calc.n))
+    angle = np.empty((n, calc.n))
     frames = np.empty(n, dtype=int)
     for i, f in enumerate(_paired_frames(force_u, coord_u, start, stop, stride,
                                          coord_stride)):
-        X = coord_u.atoms.positions.astype(np.float64)
-        F = force_u.atoms.positions.astype(np.float64)
-        e = X[b] - X[a]
-        e /= np.linalg.norm(e, axis=1, keepdims=True)
-        per_atom = (np.cross(X[mov] - X[b_of], F[mov]) * e[tid]).sum(axis=1)
-        torque[i] = np.bincount(tid, weights=per_atom, minlength=n_t)
-        angle[i] = _dihedral(*(X[dih[:, k]] for k in range(4)))
+        torque[i], angle[i] = calc(coord_u.atoms.positions.astype(np.float64),
+                                   force_u.atoms.positions.astype(np.float64))
         frames[i] = f
-    result = ChiTorques([t.label for t in torsions], torque, angle, frames, temperature)
+    result = ChiTorques(calc.labels, torque, angle, frames, temperature)
     st = result.compute_stats()
     logger.info("Chi torques: median stiffness %.1f kcal/mol/rad^2; %d of %d torsions "
                 "have |<tau>| > 3 SEM", np.median(st["stiffness"]),
-                int((np.abs(st["mean_z"]) > 3).sum()), n_t)
+                int((np.abs(st["mean_z"]) > 3).sum()), calc.n)
     return result

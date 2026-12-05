@@ -7,6 +7,8 @@ velocities (developed for ~10 ns runs written every 60 fs). There are two entry 
 |---|---|
 | `do_tica.py` | PCA, TICA and PCA→TICA on aligned force, coordinate or velocity trajectories, with mode animations and held-out validation |
 | `do_residue_forces.py` | Virial check of the force/coordinate data, and torques on side-chain χ1/χ2 torsions |
+| `calc_features.py` | All per-residue features in one pass, exported as TSV |
+| `normalize_features.py` | Combine feature TSVs from several systems and z-score within residue classes |
 
 Each output directory is named so that different settings never collide, and every
 result carries a provenance record (see [Outputs and provenance](#outputs-and-provenance)).
@@ -16,6 +18,7 @@ result carries a provenance record (see [Outputs and provenance](#outputs-and-pr
 - Python ≥ 3.10, NumPy, MDAnalysis
 - deeptime (TICA)
 - PyTorch and `torch_pca` (PCA only; uses a GPU if one is available)
+- networkx (optional; coupling betweenness) and pandas (`normalize_features.py` only)
 
 Units follow NAMD output: positions in Å, forces in kcal/mol/Å.
 
@@ -24,11 +27,14 @@ Units follow NAMD output: positions in Å, forces in kcal/mol/Å.
 ```
 do_tica.py                 component analysis CLI
 do_residue_forces.py       force diagnostics CLI
+calc_features.py             per-residue feature extraction CLI
+normalize_features.py      cross-system z-scoring of feature tables
 forceca/
   config.py                system paths, file names, atom selections
   trajectory.py            site readers (atoms / residue mean / residue sum), alignment, block averaging
   decomposition.py         PCA, TICA, PCA→TICA, held-out validation, ComponentResult
   residue_forces.py        virial check, χ-torsion detection and torque extraction
+  features.py              one-pass per-residue feature extraction
   output.py                mode animations, force statistics
   provenance.py            hashed output directories, provenance records
 ```
@@ -226,6 +232,11 @@ r.provenance    # the provenance record
 - **Sampling limits.** In 10 ns, the number of independent samples at a lag is roughly
   T / lag. Implied timescales above ~1 ns are unreliable, and per-residue features
   should be checked for stability across trajectory halves.
+- **Force TICA modes are real but fast.** At 600 fs lag, PCA→TICA ICs validate well
+  (train ≈ held-out, autocorrelation up to ~0.26), but implied timescales stay at
+  ~0.5 ps as the lag grows, and everything is noise by ~3 ps. The spectrum has no
+  gap, so individual modes are poorly defined. This regime is captured more directly
+  by the force-ACF features.
 - **Mode patterns can look structured even when the ICs are noise**, because patterns
   are shaped by the covariance. Slowness must come from the autocorrelations, not from
   how a mode looks. Sheet-parallel force modes most likely reflect stiff backbone
@@ -237,21 +248,83 @@ r.provenance    # the provenance record
   the largest outlier at both levels, with scattered ring-atom values suggesting ring
   flips or a slow rearrangement near residues 104–106.
 
-## Planned per-residue features
+## Per-residue features: `calc_features.py`
 
-Forces are best suited to equal-time (stiffness) questions; slow dynamics are better
-taken from coordinates.
+```bash
+python calc_features.py SYSTEM -T 293 [--vdos] [--slow-modes PATH --n-slow K] [options]
+```
 
-- **Translational stiffness:** ⟨FFᵀ⟩/kT of the residue force sum (trace; anisotropy in
-  a local N–CA–C frame). Dominated by covalent backbone terms; a nonbonded-only force
-  rerun (e.g. OpenMM force groups) isolates the environment.
-- **χ torsional stiffness and torque kurtosis** (implemented above).
-- **Local-to-effective stiffness ratio:** ⟨|δF|²⟩⟨|δR|²⟩/(3kT)² ≥ 1. It mixes
-  anisotropy, coupling to collective motion and anharmonicity, so it is not a pure
-  anharmonicity measure; it is also the slowest feature to converge.
-- **Force coupling network:** off-diagonal blocks of ⟨FFᵀ⟩/kT, reduced to per-residue
-  totals, long-range fraction, partner count and centralities.
-- **Slow-mode participation** from validated coordinate PCA→TICA, and slow mean forces
-  from regressing forces onto those ICs.
-- Normalize by residue type (z-scores per amino acid, with Pro, Gly, termini and His
-  states as separate classes), keeping raw values too.
+One pass over the force and coordinate trajectories (and the velocity trajectory with
+`--vdos`). Equal-time features use every `--sample-stride`-th frame (default 10);
+time-correlation features use every frame, in contiguous segments of `--acf-segment`
+frames (default 4096). Check the `dt` reported in the log, or pass `--dt-ps 0.06`.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-s`, `--sample-stride` | 10 | stride for equal-time features |
+| `-T`, `--temperature` | 300 | simulation temperature (K) |
+| `--dt-ps` | DCD header | time between frames (ps) |
+| `--no-acf` | off | skip force-ACF features (then only sampled frames are read) |
+| `--acf-max-lag-ps`, `--acf-segment` | 6, 4096 | ACF range and segment length |
+| `--vdos`, `--vdos-edges` | off, `0 1 3` | velocity power per band (THz; last band runs to Nyquist) |
+| `--slow-modes`, `--n-slow` | none, 5 | `components.npz` from a residue-mode coordinate PCA→TICA run, and how many validated ICs to use |
+| `--n-stiff-modes` | 10 | force PCA modes for `stiff_mode_participation` |
+| `--seq-cut` | 4 | sequence separation counted as long range |
+| `--edge-z` | 4 | significance threshold for coupling-network edges |
+| `--chis` | `1 2` | side-chain torsions |
+
+Outputs, in `residue-features-s<stride>[-slow<k>]_<hash>/`:
+
+| File | Contents |
+|---|---|
+| `<system>.features.tsv` | one row per residue: `segid resid resname terminus` + features |
+| `<system>.columns.tsv` | units and description of every column |
+| `<system>.stability.tsv` | Pearson/Spearman correlation of each feature between trajectory halves |
+| `<system>.arrays.npz` | 2D data for later use: coupling matrix (significant edges), unbiased squared couplings and their z-scores, force ACF curves, velocity spectra, force-PCA eigenvalues |
+| `<system>.provenance.json` | as above |
+
+### Features
+
+| Group | Columns | Notes |
+|---|---|---|
+| QC | `virial_ratio`, `virial_sem` | should be ~1 |
+| Translational stiffness | `stiff_trace`, `stiff_max_frac`, `stiff_fa`, `stiff_axis_cb_cos` | ⟨δF δFᵀ⟩/kT of the residue force sum; anisotropy in a local N–CA–C frame; stiffest axis vs CA→CB. Dominated by covalent backbone terms |
+| Fluctuation | `pos_msf`, `stiffness_ratio` | ⟨\|δR\|²⟩; local-to-effective stiffness ratio ≥ 1 (mixes anisotropy, collective coupling and anharmonicity; slowest to converge) |
+| Distribution shape | `force_kurtosis`, `pos_kurtosis` | Mardia excess kurtosis, 0 for a Gaussian; negative position kurtosis suggests flat or multimodal wells |
+| Coupling network | `coupling_total`, `coupling_longrange_frac`, `coupling_partners`, `coupling_betweenness` | off-diagonal blocks of the force covariance / kT (direct mechanical coupling) |
+| Force PCA | `stiff_mode_participation` | share of the stiffest collective force modes |
+| Side chains | `chi{1,2}_stiffness`, `_kurtosis`, `_mean_z`, `_circstd` | NaN where the torsion does not exist; large \|mean_z\| flags poor equilibration |
+| Force ACF | `facf_t0`, `facf_int`, `facf_lobe`, `facf_lobe_t` | decorrelation time, positive-lobe integral, cage-rebound depth and time |
+| Velocity spectrum | `vdos_<lo>_<hi>THz` | fraction of power per band; affected by aliasing above Nyquist (8.3 THz at 60 fs) |
+| Slow modes | `slow_participation`, `slow_amplitude`, `slow_mean_force` | from validated coordinate ICs; slow mean force = block-averaged forces regressed onto them |
+
+**Coupling noise.** Block norms of a noisy covariance are biased upward, and summed over
+all residues that bias swamps sparse couplings. The extractor therefore estimates each
+squared block norm without bias, as the elementwise product of covariances from two
+independent halves of the data, and sums those before taking square roots. Partner
+counts and betweenness use only edges significant at `--edge-z`, with the noise scale
+calibrated from the data. A small positive floor remains in `coupling_total` for
+uncoupled residues.
+
+**Stability.** Every feature is also computed on each trajectory half. Low
+between-half correlation means a feature mostly reflects sampling noise for this
+system, or that residues genuinely don't differ in it. Equal-time features converge
+fastest; `stiffness_ratio`, `pos_kurtosis` and slow-mode features need the most sampling.
+
+### Normalization across systems
+
+```bash
+python normalize_features.py all.tsv sysA/*.features.tsv sysB/*.features.tsv ...
+```
+
+Concatenates the tables (adding `system` and `source` columns) and adds a `<name>_z`
+column for each feature, z-scored within residue classes: residue name (HSD/HSE/HSP
+kept distinct), with N- and C-terminal residues as their own classes. Classes with
+fewer than `--min-count` residues (default 10) get NaN. Keep the raw values too, and
+use ablations to see what each contributes.
+
+### Not yet implemented
+
+- Nonbonded-only stiffness from a force rerun with bonded and nonbonded terms split
+  (e.g. OpenMM force groups), to separate environment from covalent connectivity.
+- Force→motion coupling (time-lagged force/coordinate analysis).
