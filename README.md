@@ -256,12 +256,6 @@ r.provenance    # the provenance record
   ~0.5 ps as the lag grows, and everything is noise by ~3 ps. The spectrum has no
   gap, so individual modes are poorly defined. This regime is captured more directly
   by the force-ACF features.
-- **Mode patterns can look structured even when the ICs are noise**, because patterns
-  are shaped by the covariance. Slowness must come from the autocorrelations, not from
-  how a mode looks. Sheet-parallel force modes most likely reflect stiff backbone
-  (peptide) terms along the strands.
-- **Localized, anticorrelated clusters** in force modes are expected at residue level:
-  each pairwise interaction pushes its two residues in opposite directions.
 - **Virial check (one system, 17,000 frames, T = 293 K):** residue level passes
   (median ratio 1.011); atom level is ~0.8, explained by `rigidBonds all`. Phe106 is
   the largest outlier at both levels, with scattered ring-atom values suggesting ring
@@ -372,3 +366,4 @@ use ablations to see what each contributes.
   nonbonded terms split to separate environment from covalent
   connectivity.
 - Force→motion coupling (time-lagged force/coordinate analysis).
+- 2D features

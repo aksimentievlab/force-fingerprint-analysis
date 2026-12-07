@@ -6,3 +6,4 @@ uvr calc_features.py --all-systems \
     -T 293 --dt-ps 0.06 \
     --directional \
     --slow-modes "pcatica-50-100-1000-res-coor_*/{system}.components.npz"
+uvr normalize_features.py normalized-features.tsv residue-features-s10-dir-slow5_*/*.features.tsv
